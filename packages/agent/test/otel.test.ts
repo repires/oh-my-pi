@@ -20,7 +20,7 @@ import {
 	resolveTelemetry,
 	type TelemetryHookContext,
 } from "@oh-my-pi/pi-agent-core/telemetry";
-import type { AgentLoopConfig, AgentMessage, AgentTool, StreamFn } from "@oh-my-pi/pi-agent-core/types";
+import type { AgentEvent, AgentLoopConfig, AgentMessage, AgentTool, StreamFn } from "@oh-my-pi/pi-agent-core/types";
 import type { AssistantMessageEvent, Message, Usage } from "@oh-my-pi/pi-ai";
 import {
 	createMockModel,
@@ -96,8 +96,9 @@ async function run(responses: MockResponse[], config: Partial<AgentLoopConfig> =
 		undefined,
 		options.stream?.(mock) ?? mock.stream,
 	);
-	for await (const _ of loop);
-	return { mock, chat: findSpan(`chat ${mock.id}`) };
+	const events: AgentEvent[] = [];
+	for await (const event of loop) events.push(event);
+	return { mock, chat: findSpan(`chat ${mock.id}`), events };
 }
 
 /** Relays `mock`'s stream, rewriting each event with `rewrite`. */
@@ -629,9 +630,40 @@ describe("detectGatewayFromHeaders", () => {
 			{ "x-generation-id": "gen-1234567890" },
 			{ name: "openrouter", callId: "gen-1234567890", routedTo: undefined },
 		],
+		[
+			"9Router with a combined provider/model served-model header",
+			{ "x-9router-model": "openai/gpt-5.6" },
+			{ name: "9router", callId: undefined, routedTo: "openai/gpt-5.6", routedModel: "openai/gpt-5.6" },
+		],
+		[
+			"9Router composing a bare served model with x-9router-provider",
+			{ "x-9router-model": "gpt-5.6", "x-9router-provider": "gh" },
+			{ name: "9router", callId: undefined, routedTo: "gh/gpt-5.6", routedModel: "gh/gpt-5.6" },
+		],
 		["LiteLLM over Helicone", { "x-litellm-call-id": "ll-1", "helicone-id": "he-1" }, { name: "litellm" }],
 	])("identifies %s", (_name, headers, expected) => {
 		expect(detectGatewayFromHeaders(headers)).toMatchObject(expected);
+	});
+
+	// `routedModel` is what may be persisted as the served model, so only
+	// model-id headers qualify: a model-group alias or a bare provider name
+	// must never be recorded as the model that served the turn.
+	it.each([
+		[
+			"LiteLLM model id",
+			{ "x-litellm-call-id": "ll-1", "x-litellm-model-id": "anthropic/claude-sonnet-4-7" },
+			"anthropic/claude-sonnet-4-7",
+		],
+		["LiteLLM model-group fallback", { "x-litellm-call-id": "ll-1", "x-litellm-model-group": "claude-fast" }, undefined],
+		[
+			"Portkey provider only",
+			{ "x-portkey-trace-id": "trace_99", "x-portkey-llm-provider": "anthropic" },
+			undefined,
+		],
+		["Helicone provider only", { "helicone-id": "req_42", "helicone-target-provider": "openai" }, undefined],
+		["9Router bare model without a provider header", { "x-9router-model": "gpt-5.6" }, "gpt-5.6"],
+	])("sets routedModel only for model-grade headers: %s", (_name, headers, expected) => {
+		expect(detectGatewayFromHeaders(headers)?.routedModel).toBe(expected);
 	});
 
 	it.each([
@@ -728,5 +760,67 @@ describe("omp.gen_ai.gateway.* span attributes", () => {
 		for (const header in responseHeaders) expect(chat?.attributes[header]).toBeUndefined();
 		// ChatUsageEvent.headers still forwards the full captured map unchanged.
 		expect(events[0]?.headers).toEqual(responseHeaders);
+	});
+});
+
+// The `message_end` snapshot is what session persistence retains, so a
+// gateway's model-grade routed target must land on `upstreamModel` there —
+// not only on the telemetry span — or downstream readers of the session
+// record (served-model detection, external relays) see only the alias the
+// turn was requested with.
+describe("gateway-routed served model persistence", () => {
+	const persistedUpstreamModel = (events: AgentEvent[]): string | undefined => {
+		const last = [...events]
+			.reverse()
+			.find(e => e.type === "message_end" && e.message.role === "assistant");
+		return last?.type === "message_end" && last.message.role === "assistant"
+			? last.message.upstreamModel
+			: undefined;
+	};
+
+	it("records 9Router's served model on the persisted assistant record", async () => {
+		const { events, chat } = await run([
+			{
+				content: ["ok"],
+				responseHeaders: { "x-9router-model": "gpt-5.6", "x-9router-provider": "gh" },
+			},
+		]);
+		expect(persistedUpstreamModel(events)).toBe("gh/gpt-5.6");
+		expect(chat?.attributes[OmpGenAIAttr.GatewayName]).toBe("9router");
+		expect(chat?.attributes[OmpGenAIAttr.GatewayRoutedTo]).toBe("gh/gpt-5.6");
+	});
+
+	it("records LiteLLM's model id on the persisted assistant record", async () => {
+		const { events } = await run([
+			{
+				content: ["ok"],
+				responseHeaders: {
+					"x-litellm-call-id": "ll-call-abc",
+					"x-litellm-model-id": "anthropic/claude-sonnet-4-7",
+				},
+			},
+		]);
+		expect(persistedUpstreamModel(events)).toBe("anthropic/claude-sonnet-4-7");
+	});
+
+	it("never overwrites a provider-reported upstream model with the gateway header", async () => {
+		const { events } = await run([
+			{
+				content: ["ok"],
+				upstreamModel: "signed-provider/model",
+				responseHeaders: { "x-9router-model": "gh/gpt-5.6" },
+			},
+		]);
+		expect(persistedUpstreamModel(events)).toBe("signed-provider/model");
+	});
+
+	it("records nothing for a provider-only gateway header", async () => {
+		const { events } = await run([
+			{
+				content: ["ok"],
+				responseHeaders: { "x-portkey-trace-id": "trace_99", "x-portkey-llm-provider": "anthropic" },
+			},
+		]);
+		expect(persistedUpstreamModel(events)).toBeUndefined();
 	});
 });

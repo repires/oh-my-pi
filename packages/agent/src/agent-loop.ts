@@ -70,6 +70,7 @@ import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } fro
 import { SpeculativeOperationCoordinator } from "./speculative-execution";
 import {
 	type AgentTelemetry,
+	detectGatewayFromHeaders,
 	failChatSpan,
 	finishChatSpan,
 	finishExecuteToolSpan,
@@ -2484,6 +2485,18 @@ async function streamAssistantResponse(
 		return userOnResponse?.(response, modelInfo);
 	};
 
+	// Persist a gateway's model-grade routed target as the served model when
+	// the provider recorded none of its own: signed reasoning ids and served
+	// echoes already on `upstreamModel` always win, and provider-only gateway
+	// headers (Portkey, Helicone) carry no `routedModel` to fill. Applied to
+	// the finalized message before its `message_end` snapshot, so the session
+	// record retains it alongside telemetry's gateway attributes.
+	const applyGatewayRoutedModel = (message: AssistantMessage): void => {
+		if (message.upstreamModel) return;
+		const routedModel = detectGatewayFromHeaders(capturedHeaders)?.routedModel;
+		if (routedModel) message.upstreamModel = routedModel;
+	};
+
 	// Cursor executes its tools server-side during the stream and hands each
 	// result to `cursorOnToolResult`; the host persists them after the assistant
 	// message, so this loop never runs them and never sees them. A follow-up the
@@ -2744,6 +2757,7 @@ async function streamAssistantResponse(
 						if (!addedPartial) {
 							stream.push({ type: "message_start", message: snapshotAssistantMessage(finalMessage) });
 						}
+						applyGatewayRoutedModel(finalMessage);
 						stream.push({ type: "message_end", message: snapshotAssistantMessage(finalMessage) });
 						await finishChat(finalMessage);
 						speculationSettled = true;
@@ -3002,6 +3016,7 @@ async function streamAssistantResponse(
 					stream.push({ type: "message_start", message: snapshotAssistantMessage(trailing) });
 				}
 				await appendCursorToolResults();
+				applyGatewayRoutedModel(trailing);
 				stream.push({ type: "message_end", message: snapshotAssistantMessage(trailing) });
 				await finishChat(trailing);
 				speculationSettled = true;

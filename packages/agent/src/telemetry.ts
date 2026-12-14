@@ -1286,12 +1286,21 @@ export interface GatewayHeaderDetection {
 	readonly name: string;
 	readonly callId: string | undefined;
 	readonly routedTo: string | undefined;
+	/**
+	 * Model-grade routed target (e.g. LiteLLM's `x-litellm-model-id`, 9Router's
+	 * `x-9router-model`), as opposed to `routedTo`, which for some gateways
+	 * (Portkey, Helicone) names only the provider. Populated only when the
+	 * gateway surfaces a model id, so it is safe to persist as the served model
+	 * (`AssistantMessage.upstreamModel`); `undefined` means the gateway
+	 * surfaced no model id (or only a provider / model-group alias).
+	 */
+	readonly routedModel: string | undefined;
 }
 
 /**
  * Identify a known LLM gateway / proxy from response headers (LiteLLM,
- * Helicone, Portkey). Returns `undefined` when no recognizable pattern is
- * present so direct-API traffic stays unaffected.
+ * Helicone, Portkey, 9Router). Returns `undefined` when no recognizable
+ * pattern is present so direct-API traffic stays unaffected.
  *
  * Header keys are matched case-insensitively against the lowercased map that
  * {@link ProviderResponseMetadata.headers} produces.
@@ -1302,15 +1311,24 @@ export function detectGatewayFromHeaders(
 	if (!headers) return undefined;
 	const litellmCallId = headers["x-litellm-call-id"];
 	if (litellmCallId) {
+		const modelId = headers["x-litellm-model-id"];
 		return {
 			name: "litellm",
 			callId: litellmCallId,
-			routedTo: headers["x-litellm-model-id"] ?? headers["x-litellm-model-group"],
+			routedTo: modelId ?? headers["x-litellm-model-group"],
+			// The model-group fallback names the requested group, not the
+			// model that served the turn, so only the model id is model-grade.
+			routedModel: modelId,
 		};
 	}
 	const heliconeId = headers["helicone-id"];
 	if (heliconeId) {
-		return { name: "helicone", callId: heliconeId, routedTo: headers["helicone-target-provider"] };
+		return {
+			name: "helicone",
+			callId: heliconeId,
+			routedTo: headers["helicone-target-provider"],
+			routedModel: undefined,
+		};
 	}
 	const portkeyId = headers["x-portkey-trace-id"] ?? headers["x-portkey-request-id"];
 	if (portkeyId) {
@@ -1318,7 +1336,21 @@ export function detectGatewayFromHeaders(
 			name: "portkey",
 			callId: portkeyId,
 			routedTo: headers["x-portkey-llm-provider"] ?? headers["x-portkey-provider"],
+			routedModel: undefined,
 		};
+	}
+	const ninerouterModel = headers["x-9router-model"];
+	if (ninerouterModel) {
+		// 9Router's served-model header is model-grade: it carries the
+		// resolved provider/model, or a bare model id alongside a separate
+		// `x-9router-provider` header, which is composed back into the
+		// provider/model form so consumers see one shape.
+		const ninerouterProvider = headers["x-9router-provider"];
+		const routedModel =
+			ninerouterProvider && !ninerouterModel.includes("/")
+				? `${ninerouterProvider}/${ninerouterModel}`
+				: ninerouterModel;
+		return { name: "9router", callId: undefined, routedTo: routedModel, routedModel };
 	}
 	const openRouterGenerationId = headers["x-generation-id"];
 	if (openRouterGenerationId?.startsWith("gen-")) {
@@ -1327,7 +1359,7 @@ export function detectGatewayFromHeaders(
 		// undefined here. The `gen-` prefix on `x-generation-id` is OpenRouter-
 		// specific and disambiguates from other proxies that also expose a
 		// `x-generation-id` header.
-		return { name: "openrouter", callId: openRouterGenerationId, routedTo: undefined };
+		return { name: "openrouter", callId: openRouterGenerationId, routedTo: undefined, routedModel: undefined };
 	}
 	return undefined;
 }
